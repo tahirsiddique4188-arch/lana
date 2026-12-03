@@ -259,7 +259,7 @@ private fun LanaLiveVoiceScreen() {
     pitchRef.value = voicePitch
     speedRef.value = speechSpeed
 
-    val voicePhase = when {
+    val activePhase = when {
         !isCallActive -> VoicePhase.IDLE
         isMuted -> VoicePhase.MUTED
         isSpeaking -> VoicePhase.SPEAKING
@@ -268,304 +268,95 @@ private fun LanaLiveVoiceScreen() {
         else -> VoicePhase.LISTENING
     }
 
-    LaunchedEffect(isCallActive) {
-        activity?.window?.let { win ->
-            if (isCallActive) {
-                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
-                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
+    val speechRecognizer = remember {
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        } else {
+            null
         }
     }
 
-    LaunchedEffect(transcripts.size, transcripts.lastOrNull()?.text) {
-        if (transcripts.isNotEmpty()) {
-            listState.animateScrollToItem(transcripts.lastIndex)
+    val ttsRef = remember { mutableStateOf<TextToSpeech?>(null) }
+    val startListeningFn = remember { mutableStateOf<() -> Unit>({}) }
+    val stopListeningFn = remember { mutableStateOf<() -> Unit>({}) }
+    val speakReplyFn = remember { mutableStateOf<(String) -> Unit>({}) }
+
+    fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun removePartialTranscript() {
+        val currentPartialId = partialUserId
+        if (currentPartialId != null) {
+            transcripts.removeAll { it.id == currentPartialId }
+            partialUserId = null
         }
     }
 
-    val ttsHolder = remember { arrayOfNulls<TextToSpeech>(1) }
-    val recognizerHolder = remember { arrayOfNulls<SpeechRecognizer>(1) }
-
-    fun stopRecognizerSafely() {
-        mainHandler.post {
-            try {
-                recognizerHolder[0]?.stopListening()
-                recognizerHolder[0]?.cancel()
-            } catch (_: Exception) {
-            }
-            isListening = false
-            audioLevel = 0.12f
-        }
-    }
-
-    fun startListeningLoop() {
-        mainHandler.post {
-            if (!isCallActiveRef.value || isMutedRef.value || isSpeakingRef.value || isThinkingRef.value) {
-                return@post
-            }
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                isCallActive = false
-                statusMessage = "Microphone permission required"
-                return@post
-            }
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                statusMessage = "Speech recognizer unavailable on this device"
-                return@post
-            }
-
-            try {
-                recognizerHolder[0]?.cancel()
-                recognizerHolder[0]?.destroy()
-            } catch (_: Exception) {
-            }
-
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-            recognizerHolder[0] = recognizer
-
-            val lang = languageRef.value
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+    fun upsertPartialTranscript(text: String) {
+        if (text.isBlank()) return
+        val existingIndex = partialUserId?.let { id -> transcripts.indexOfFirst { it.id == id } } ?: -1
+        if (existingIndex >= 0) {
+            transcripts[existingIndex] = transcripts[existingIndex].copy(
+                text = text.trim(),
+                timestamp = currentTimeFormatted(),
+                isPartial = true
+            )
+        } else {
+            val newId = UUID.randomUUID().toString()
+            partialUserId = newId
+            transcripts.add(
+                TranscriptEntry(
+                    id = newId,
+                    isFromUser = true,
+                    text = text.trim(),
+                    timestamp = currentTimeFormatted(),
+                    isPartial = true
                 )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.recognizerTag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang.recognizerTag)
-                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            }
-
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    isListening = true
-                    statusMessage = if (lang == AssistantLanguage.BENGALI) {
-                        "শুনছি... কথা বলুন"
-                    } else {
-                        "Listening..."
-                    }
-                }
-
-                override fun onBeginningOfSpeech() {
-                    audioLevel = 0.65f
-                }
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.1f, 1.0f)
-                    audioLevel = normalized
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-                override fun onEndOfSpeech() {
-                    isListening = false
-                    audioLevel = 0.25f
-                }
-
-                override fun onError(error: Int) {
-                    isListening = false
-                    audioLevel = 0.12f
-                    val currentId = partialUserId
-                    if (currentId != null) {
-                        transcripts.removeAll { it.id == currentId && it.isPartial }
-                        partialUserId = null
-                    }
-                    if (!isCallActiveRef.value || isMutedRef.value) return
-
-                    when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                            mainHandler.postDelayed({ startListeningLoop() }, 350L)
-                        }
-
-                        SpeechRecognizer.ERROR_AUDIO,
-                        SpeechRecognizer.ERROR_CLIENT -> {
-                            mainHandler.postDelayed({ startListeningLoop() }, 600L)
-                        }
-
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            isCallActive = false
-                            statusMessage = "Microphone permission denied"
-                        }
-
-                        else -> {
-                            statusMessage = "Retrying voice capture..."
-                            mainHandler.postDelayed({ startListeningLoop() }, 900L)
-                        }
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isListening = false
-                    audioLevel = 0.15f
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spokenText = matches?.firstOrNull()?.trim().orEmpty()
-
-                    val currentPartialId = partialUserId
-                    if (currentPartialId != null) {
-                        transcripts.removeAll { it.id == currentPartialId }
-                        partialUserId = null
-                    }
-
-                    if (spokenText.isEmpty() || !isCallActiveRef.value) {
-                        if (isCallActiveRef.value && !isMutedRef.value) {
-                            mainHandler.postDelayed({ startListeningLoop() }, 300L)
-                        }
-                        return
-                    }
-
-                    transcripts.add(
-                        TranscriptEntry(
-                            isFromUser = true,
-                            text = spokenText,
-                            timestamp = currentTimeFormatted(),
-                            isPartial = false
-                        )
-                    )
-
-                    isThinking = true
-                    statusMessage = if (lang == AssistantLanguage.BENGALI) {
-                        "ভাবছি..."
-                    } else {
-                        "Thinking..."
-                    }
-
-                    coroutineScope.launch {
-                        delay(650L)
-                        if (!isCallActiveRef.value) {
-                            isThinking = false
-                            return@launch
-                        }
-                        val reply = generateAssistantReply(spokenText, languageRef.value)
-                        isThinking = false
-                        transcripts.add(
-                            TranscriptEntry(
-                                isFromUser = false,
-                                text = reply,
-                                timestamp = currentTimeFormatted(),
-                                isPartial = false
-                            )
-                        )
-
-                        val tts = ttsHolder[0]
-                        if (tts != null && ttsReady) {
-                            isSpeaking = true
-                            statusMessage = if (languageRef.value == AssistantLanguage.BENGALI) {
-                                "লানা বলছে..."
-                            } else {
-                                "Lana speaking..."
-                            }
-                            tts.setPitch(pitchRef.value)
-                            tts.setSpeechRate(speedRef.value)
-                            tts.language = languageRef.value.locale
-                            val utteranceId = UUID.randomUUID().toString()
-                            tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                        } else {
-                            if (isCallActiveRef.value && !isMutedRef.value) {
-                                startListeningLoop()
-                            }
-                        }
-                    }
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    if (!isCallActiveRef.value || isMutedRef.value) return
-                    val partialMatches =
-                        partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partialText = partialMatches?.firstOrNull()?.trim().orEmpty()
-                    if (partialText.isEmpty()) return
-
-                    val existingId = partialUserId
-                    if (existingId == null) {
-                        val newId = UUID.randomUUID().toString()
-                        partialUserId = newId
-                        transcripts.add(
-                            TranscriptEntry(
-                                id = newId,
-                                isFromUser = true,
-                                text = partialText,
-                                timestamp = currentTimeFormatted(),
-                                isPartial = true
-                            )
-                        )
-                    } else {
-                        val idx = transcripts.indexOfFirst { it.id == existingId }
-                        if (idx != -1) {
-                            transcripts[idx] = transcripts[idx].copy(text = partialText)
-                        }
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
-
-            try {
-                recognizer.startListening(intent)
-            } catch (_: Exception) {
-                isListening = false
-                mainHandler.postDelayed({ startListeningLoop() }, 700L)
-            }
+            )
         }
     }
 
-    DisposableEffect(context) {
-        val tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsHolder[0]?.let { engine ->
-                    engine.language = languageRef.value.locale
-                    engine.setPitch(pitchRef.value)
-                    engine.setSpeechRate(speedRef.value)
-                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            mainHandler.post {
-                                isSpeaking = true
-                                audioLevel = 0.72f
-                            }
-                        }
-
-                        override fun onDone(utteranceId: String?) {
-                            mainHandler.post {
-                                isSpeaking = false
-                                audioLevel = 0.15f
-                                if (isCallActiveRef.value && !isMutedRef.value) {
-                                    startListeningLoop()
-                                } else if (isCallActiveRef.value && isMutedRef.value) {
-                                    statusMessage = "Microphone muted"
-                                }
-                            }
-                        }
-
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            mainHandler.post {
-                                isSpeaking = false
-                                audioLevel = 0.15f
-                                if (isCallActiveRef.value && !isMutedRef.value) {
-                                    startListeningLoop()
-                                }
-                            }
-                        }
-                    })
-                }
-                ttsReady = true
-            }
+    fun commitFinalUserTranscript(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            removePartialTranscript()
+            return
         }
-        ttsHolder[0] = tts
-
-        onDispose {
-            stopRecognizerSafely()
-            try {
-                recognizerHolder[0]?.destroy()
-            } catch (_: Exception) {
-            }
-            try {
-                tts.stop()
-                tts.shutdown()
-            } catch (_: Exception) {
-            }
+        val existingIndex = partialUserId?.let { id -> transcripts.indexOfFirst { it.id == id } } ?: -1
+        if (existingIndex >= 0) {
+            transcripts[existingIndex] = transcripts[existingIndex].copy(
+                text = cleaned,
+                timestamp = currentTimeFormatted(),
+                isPartial = false
+            )
+            partialUserId = null
+        } else {
+            transcripts.add(
+                TranscriptEntry(
+                    isFromUser = true,
+                    text = cleaned,
+                    timestamp = currentTimeFormatted(),
+                    isPartial = false
+                )
+            )
         }
+    }
+
+    fun activateLiveCallNow() {
+        isCallActive = true
+        isMuted = false
+        isThinking = false
+        isSpeaking = false
+        statusMessage = "Listening (${languageRef.value.label})..."
+        mainHandler.postDelayed({
+            if (isCallActiveRef.value && !isMutedRef.value) {
+                startListeningFn.value.invoke()
+            }
+        }, 120L)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -574,26 +365,21 @@ private fun LanaLiveVoiceScreen() {
         if (granted) {
             if (pendingCallStart) {
                 pendingCallStart = false
-                isCallActive = true
-                isMuted = false
-                startListeningLoop()
+                activateLiveCallNow()
+            } else if (isCallActiveRef.value && !isMutedRef.value) {
+                startListeningFn.value.invoke()
             }
         } else {
             pendingCallStart = false
             isCallActive = false
+            isListening = false
             statusMessage = "Microphone permission is required for live voice"
         }
     }
 
-    fun activateCallWithPermissionCheck() {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            isCallActive = true
-            isMuted = false
-            isThinking = false
-            isSpeaking = false
-            startListeningLoop()
+    fun beginOrResumeCall() {
+        if (hasAudioPermission()) {
+            activateLiveCallNow()
         } else {
             pendingCallStart = true
             statusMessage = "Requesting microphone permission..."
@@ -609,63 +395,301 @@ private fun LanaLiveVoiceScreen() {
         isSpeaking = false
         isListening = false
         audioLevel = 0.12f
-        val currentId = partialUserId
-        if (currentId != null) {
-            transcripts.removeAll { it.id == currentId && it.isPartial }
-            partialUserId = null
-        }
-        stopRecognizerSafely()
-        try {
-            ttsHolder[0]?.stop()
-        } catch (_: Exception) {
-        }
-        statusMessage = "Call ended • Tap Start Call anytime"
+        removePartialTranscript()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopListeningFn.value.invoke()
+        ttsRef.value?.stop()
+        statusMessage = "Call ended"
     }
 
-    fun toggleMute() {
-        if (!isCallActive) return
-        val nextMuted = !isMuted
-        isMuted = nextMuted
-        if (nextMuted) {
-            stopRecognizerSafely()
+    fun applyTtsVoiceSettings(engine: TextToSpeech?) {
+        val target = engine ?: return
+        val lang = languageRef.value
+        val res = target.setLanguage(lang.locale)
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            target.setLanguage(Locale.US)
+        }
+        target.setPitch(pitchRef.value.coerceIn(0.5f, 2.0f))
+        target.setSpeechRate(speedRef.value.coerceIn(0.5f, 2.0f))
+    }
+
+    speakReplyFn.value = { replyText ->
+        val engine = ttsRef.value
+        if (!isCallActiveRef.value) {
+            isSpeaking = false
+        } else if (ttsReady && engine != null) {
+            applyTtsVoiceSettings(engine)
+            isSpeaking = true
+            isListening = false
+            statusMessage = "Lana is speaking..."
+            val utteranceId = "lana_${UUID.randomUUID()}"
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+            }
+            val speakResult = engine.speak(replyText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            if (speakResult == TextToSpeech.ERROR) {
+                isSpeaking = false
+                if (isCallActiveRef.value && !isMutedRef.value) {
+                    startListeningFn.value.invoke()
+                }
+            }
+        } else {
+            isSpeaking = true
+            statusMessage = "Lana is replying..."
+            mainHandler.postDelayed({
+                isSpeaking = false
+                if (isCallActiveRef.value && !isMutedRef.value) {
+                    startListeningFn.value.invoke()
+                }
+            }, 1400L)
+        }
+    }
+
+    startListeningFn.value = {
+        if (!isCallActiveRef.value || isMutedRef.value || isSpeakingRef.value || isThinkingRef.value) {
+            return@value
+        }
+        if (!hasAudioPermission()) {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return@value
+        }
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            statusMessage = "SpeechRecognizer unavailable on this device"
+            isListening = false
+            return@value
+        }
+        try {
+            recognizer.cancel()
+        } catch (_: Exception) {
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageRef.value.recognizerTag)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+        isListening = true
+        statusMessage = "Listening (${languageRef.value.label})..."
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            isListening = false
+            statusMessage = "Could not start microphone listener"
+        }
+    }
+
+    stopListeningFn.value = {
+        isListening = false
+        if (!isSpeakingRef.value) {
+            audioLevel = 0.12f
+        }
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    DisposableEffect(context) {
+        val engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                applyTtsVoiceSettings(ttsRef.value)
+            } else {
+                ttsReady = false
+            }
+        }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                mainHandler.post {
+                    isSpeaking = true
+                    isListening = false
+                    statusMessage = "Lana is speaking..."
+                }
+            }
+
+            override fun onDone(utteranceId: String?) {
+                mainHandler.post {
+                    isSpeaking = false
+                    audioLevel = 0.12f
+                    if (isCallActiveRef.value && !isMutedRef.value && !isThinkingRef.value) {
+                        statusMessage = "Listening (${languageRef.value.label})..."
+                        startListeningFn.value.invoke()
+                    } else if (isCallActiveRef.value && isMutedRef.value) {
+                        statusMessage = "Microphone muted"
+                    }
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                mainHandler.post {
+                    isSpeaking = false
+                    audioLevel = 0.12f
+                    if (isCallActiveRef.value && !isMutedRef.value && !isThinkingRef.value) {
+                        startListeningFn.value.invoke()
+                    }
+                }
+            }
+        })
+        ttsRef.value = engine
+
+        onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
             try {
-                ttsHolder[0]?.stop()
+                speechRecognizer?.destroy()
             } catch (_: Exception) {
             }
-            isSpeaking = false
-            statusMessage = "Microphone muted"
-        } else {
-            statusMessage = if (selectedLanguage == AssistantLanguage.BENGALI) {
-                "মাইক চালু • শুনছি..."
-            } else {
-                "Mic unmuted • Listening..."
+            try {
+                engine.stop()
+                engine.shutdown()
+            } catch (_: Exception) {
             }
-            startListeningLoop()
+        }
+    }
+
+    DisposableEffect(speechRecognizer) {
+        val recognizer = speechRecognizer
+        if (recognizer != null) {
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListening = true
+                    if (!isMutedRef.value && !isSpeakingRef.value) {
+                        statusMessage = "Listening (${languageRef.value.label})..."
+                    }
+                }
+
+                override fun onBeginningOfSpeech() {
+                    audioLevel = 0.55f
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.1f, 1.0f)
+                    audioLevel = normalized
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+                override fun onEndOfSpeech() {
+                    isListening = false
+                }
+
+                override fun onError(error: Int) {
+                    isListening = false
+                    audioLevel = 0.12f
+                    removePartialTranscript()
+                    if (!isCallActiveRef.value || isMutedRef.value || isSpeakingRef.value || isThinkingRef.value) {
+                        return
+                    }
+                    val retryDelay = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 250L
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 600L
+                        else -> 500L
+                    }
+                    mainHandler.postDelayed({
+                        if (isCallActiveRef.value && !isMutedRef.value && !isSpeakingRef.value && !isThinkingRef.value) {
+                            startListeningFn.value.invoke()
+                        }
+                    }, retryDelay)
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isListening = false
+                    audioLevel = 0.15f
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val spokenText = matches?.firstOrNull()?.trim().orEmpty()
+                    if (spokenText.isEmpty()) {
+                        removePartialTranscript()
+                        if (isCallActiveRef.value && !isMutedRef.value && !isSpeakingRef.value) {
+                            startListeningFn.value.invoke()
+                        }
+                        return
+                    }
+                    commitFinalUserTranscript(spokenText)
+                    if (!isCallActiveRef.value) return
+
+                    isThinking = true
+                    statusMessage = "Thinking..."
+                    coroutineScope.launch {
+                        delay(450L)
+                        if (!isCallActiveRef.value) {
+                            isThinking = false
+                            return@launch
+                        }
+                        val reply = generateAssistantReply(
+                            userInput = spokenText,
+                            language = languageRef.value
+                        )
+                        transcripts.add(
+                            TranscriptEntry(
+                                isFromUser = false,
+                                text = reply,
+                                timestamp = currentTimeFormatted()
+                            )
+                        )
+                        isThinking = false
+                        speakReplyFn.value.invoke(reply)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (!isCallActiveRef.value || isMutedRef.value) return
+                    val partialMatches =
+                        partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partialText = partialMatches?.firstOrNull()?.trim().orEmpty()
+                    if (partialText.isNotEmpty()) {
+                        upsertPartialTranscript(partialText)
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            })
+        }
+        onDispose {
+            try {
+                recognizer?.setRecognitionListener(null)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(activePhase) {
+        while (activePhase == VoicePhase.SPEAKING) {
+            audioLevel = listOf(0.45f, 0.82f, 0.35f, 0.92f, 0.58f, 0.74f).random()
+            delay(140L)
+        }
+        if (activePhase != VoicePhase.LISTENING) {
+            audioLevel = 0.14f
+        }
+    }
+
+    LaunchedEffect(isCallActive) {
+        val window = activity?.window ?: return@LaunchedEffect
+        if (isCallActive) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    if (isCallActiveRef.value) {
-                        stopRecognizerSafely()
-                        try {
-                            ttsHolder[0]?.stop()
-                        } catch (_: Exception) {
-                        }
-                        isSpeaking = false
-                        statusMessage = "Paused in background"
+            if (event == Lifecycle.Event.ON_STOP && isCallActiveRef.value) {
+                stopListeningFn.value.invoke()
+                ttsRef.value?.stop()
+                isSpeaking = false
+                statusMessage = "Paused in background"
+            } else if (event == Lifecycle.Event.ON_START && isCallActiveRef.value && !isMutedRef.value && !isSpeakingRef.value && !isThinkingRef.value) {
+                mainHandler.postDelayed({
+                    if (isCallActiveRef.value && !isMutedRef.value && !isSpeakingRef.value && !isThinkingRef.value) {
+                        startListeningFn.value.invoke()
                     }
-                }
-
-                Lifecycle.Event.ON_RESUME -> {
-                    if (isCallActiveRef.value && !isMutedRef.value) {
-                        startListeningLoop()
-                    }
-                }
-
-                else -> Unit
+                }, 250L)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -674,7 +698,13 @@ private fun LanaLiveVoiceScreen() {
         }
     }
 
-    Column(
+    LaunchedEffect(transcripts.size) {
+        if (transcripts.isNotEmpty()) {
+            listState.animateScrollToItem(transcripts.lastIndex)
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -688,235 +718,184 @@ private fun LanaLiveVoiceScreen() {
             )
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        TopLiveHeader(
-            selectedLanguage = selectedLanguage,
-            isCallActive = isCallActive,
-            onSelectLanguage = { lang ->
-                selectedLanguage = lang
-                prefs.edit().putString(LanaPrefs.KEY_LANGUAGE, lang.code).apply()
-                ttsHolder[0]?.language = lang.locale
-                if (isCallActive && !isMuted) {
-                    stopRecognizerSafely()
-                    mainHandler.postDelayed({ startListeningLoop() }, 200L)
-                }
-            },
-            onOpenSettings = { showSettingsDialog = true }
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        GlowingVoiceOrb(
-            phase = voicePhase,
-            audioLevel = audioLevel,
-            statusMessage = statusMessage,
-            modifier = Modifier.padding(vertical = 4.dp)
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Surface(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            shape = RoundedCornerShape(24.dp),
-            color = ObsidianSurface.copy(alpha = 0.85f),
-            border = BorderStroke(1.dp, ObsidianBorder)
+                .fillMaxSize()
+                .padding(horizontal = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (transcripts.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Live transcript will appear here",
-                        color = TextSecondary,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(transcripts, key = { it.id }) { entry ->
-                        TranscriptBubble(entry = entry)
+            TopHeaderBar(
+                selectedLanguage = selectedLanguage,
+                isCallActive = isCallActive,
+                onSelectLanguage = { lang ->
+                    selectedLanguage = lang
+                    prefs.edit().putString(LanaPrefs.KEY_LANGUAGE, lang.code).apply()
+                    applyTtsVoiceSettings(ttsRef.value)
+                    if (isCallActive && !isMuted && !isSpeaking && !isThinking) {
+                        startListeningFn.value.invoke()
+                    } else if (!isCallActive) {
+                        statusMessage = "Language set to ${lang.label}"
+                    }
+                },
+                onOpenSettings = { showSettingsDialog = true }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            GlowingVoiceOrb(
+                phase = activePhase,
+                audioLevel = audioLevel,
+                statusMessage = statusMessage,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = ObsidianSurface.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, ObsidianBorder)
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "LIVE TRANSCRIPT",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                letterSpacing = 1.4.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = TextSecondary
+                        )
+                        Text(
+                            text = "${transcripts.size} turns",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp),
+                        contentPadding = PaddingValues(bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(transcripts, key = { it.id }) { entry ->
+                            TranscriptBubble(entry = entry)
+                        }
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            BottomCallControls(
+                isCallActive = isCallActive,
+                isMuted = isMuted,
+                onToggleCall = {
+                    if (isCallActive) {
+                        endLiveCall()
+                    } else {
+                        beginOrResumeCall()
+                    }
+                },
+                onToggleMute = {
+                    if (!isCallActive) return@BottomCallControls
+                    val nextMuted = !isMuted
+                    isMuted = nextMuted
+                    if (nextMuted) {
+                        removePartialTranscript()
+                        stopListeningFn.value.invoke()
+                        ttsRef.value?.stop()
+                        isSpeaking = false
+                        statusMessage = "Microphone muted"
+                    } else {
+                        statusMessage = "Listening (${languageRef.value.label})..."
+                        if (!isSpeaking && !isThinking) {
+                            startListeningFn.value.invoke()
+                        }
+                    }
+                }
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
-        BottomCallControls(
-            isCallActive = isCallActive,
-            isMuted = isMuted,
-            onToggleCall = {
-                if (isCallActive) endLiveCall() else activateCallWithPermissionCheck()
-            },
-            onToggleMute = { toggleMute() }
-        )
-    }
-
-    if (showSettingsDialog) {
-        var draftPitch by remember(voicePitch) { mutableFloatStateOf(voicePitch) }
-        var draftSpeed by remember(speechSpeed) { mutableFloatStateOf(speechSpeed) }
-
-        AlertDialog(
-            onDismissRequest = { showSettingsDialog = false },
-            containerColor = ObsidianSurface,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            shape = RoundedCornerShape(24.dp),
-            title = {
-                Text(
-                    text = "Voice & Speech Settings",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Voice Pitch", color = TextPrimary, fontSize = 14.sp)
-                            Text(
-                                text = String.format(Locale.US, "%.2fx", draftPitch),
-                                color = ElectricCyan,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp
-                            )
-                        }
-                        Slider(
-                            value = draftPitch,
-                            onValueChange = { draftPitch = it },
-                            valueRange = 0.5f..2.0f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = ElectricCyan,
-                                activeTrackColor = ElectricCyan,
-                                inactiveTrackColor = ObsidianBorder
-                            )
-                        )
-                    }
-
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Speech Speed", color = TextPrimary, fontSize = 14.sp)
-                            Text(
-                                text = String.format(Locale.US, "%.2fx", draftSpeed),
-                                color = VioletPulse,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp
-                            )
-                        }
-                        Slider(
-                            value = draftSpeed,
-                            onValueChange = { draftSpeed = it },
-                            valueRange = 0.5f..2.0f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = VioletPulse,
-                                activeTrackColor = VioletPulse,
-                                inactiveTrackColor = ObsidianBorder
-                            )
-                        )
-                    }
-
-                    TextButton(
-                        onClick = {
-                            draftPitch = LanaPrefs.DEFAULT_PITCH
-                            draftSpeed = LanaPrefs.DEFAULT_SPEED
-                        }
-                    ) {
-                        Text("Reset to Default (1.00x)", color = TextSecondary)
-                    }
+        if (showSettingsDialog) {
+            VoiceSettingsDialog(
+                initialPitch = voicePitch,
+                initialSpeed = speechSpeed,
+                onDismiss = { showSettingsDialog = false },
+                onSave = { newPitch, newSpeed ->
+                    voicePitch = newPitch.coerceIn(0.5f, 2.0f)
+                    speechSpeed = newSpeed.coerceIn(0.5f, 2.0f)
+                    prefs.edit()
+                        .putFloat(LanaPrefs.KEY_PITCH, voicePitch)
+                        .putFloat(LanaPrefs.KEY_SPEED, speechSpeed)
+                        .apply()
+                    applyTtsVoiceSettings(ttsRef.value)
+                    showSettingsDialog = false
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSettingsDialog = false }) {
-                    Text("Cancel", color = TextSecondary)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        voicePitch = draftPitch
-                        speechSpeed = draftSpeed
-                        prefs.edit()
-                            .putFloat(LanaPrefs.KEY_PITCH, draftPitch)
-                            .putFloat(LanaPrefs.KEY_SPEED, draftSpeed)
-                            .apply()
-                        ttsHolder[0]?.setPitch(draftPitch)
-                        ttsHolder[0]?.setSpeechRate(draftSpeed)
-                        showSettingsDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ElectricCyan,
-                        contentColor = Color(0xFF041018)
-                    )
-                ) {
-                    Text("Save", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        )
+            )
+        }
     }
 }
 
 @Composable
-private fun TopLiveHeader(
+private fun TopHeaderBar(
     selectedLanguage: AssistantLanguage,
     isCallActive: Boolean,
     onSelectLanguage: (AssistantLanguage) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
                     .size(10.dp)
                     .clip(CircleShape)
-                    .background(if (isCallActive) EmeraldActive else ElectricCyan.copy(alpha = 0.55f))
+                    .background(if (isCallActive) EmeraldActive else ElectricCyan)
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = "LANA LIVE",
-                color = TextPrimary,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
-                fontSize = 15.sp
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp
+                ),
+                color = TextPrimary
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             AssistantLanguage.entries.forEach { lang ->
-                val selected = selectedLanguage == lang
+                val selected = lang == selectedLanguage
                 FilterChip(
                     selected = selected,
                     onClick = { onSelectLanguage(lang) },
                     label = {
                         Text(
                             text = lang.label,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false
                         )
                     },
                     leadingIcon = if (selected) {
@@ -924,10 +903,12 @@ private fun TopLiveHeader(
                             Icon(
                                 imageVector = Icons.Rounded.Language,
                                 contentDescription = null,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-                    } else null,
+                    } else {
+                        null
+                    },
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = ObsidianSurface,
                         labelColor = TextSecondary,
@@ -939,23 +920,23 @@ private fun TopLiveHeader(
                         enabled = true,
                         selected = selected,
                         borderColor = ObsidianBorder,
-                        selectedBorderColor = ElectricCyan.copy(alpha = 0.6f)
-                    )
+                        selectedBorderColor = ElectricCyan.copy(alpha = 0.55f)
+                    ),
+                    modifier = Modifier.padding(end = 6.dp)
                 )
             }
 
             IconButton(
                 onClick = onOpenSettings,
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
                     .background(ObsidianSurface)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
                     contentDescription = "Voice Settings",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(20.dp)
+                    tint = TextPrimary
                 )
             }
         }
@@ -970,149 +951,156 @@ private fun GlowingVoiceOrb(
     modifier: Modifier = Modifier
 ) {
     val targetPrimaryColor = when (phase) {
-        VoicePhase.IDLE -> ElectricCyan.copy(alpha = 0.65f)
-        VoicePhase.LISTENING -> ElectricCyan
+        VoicePhase.IDLE -> ElectricCyan
+        VoicePhase.LISTENING -> EmeraldActive
         VoicePhase.THINKING -> AmberThinking
         VoicePhase.SPEAKING -> VioletPulse
-        VoicePhase.MUTED -> CoralEnd.copy(alpha = 0.75f)
+        VoicePhase.MUTED -> CoralEnd
     }
     val targetSecondaryColor = when (phase) {
-        VoicePhase.IDLE -> VioletPulse.copy(alpha = 0.45f)
-        VoicePhase.LISTENING -> EmeraldActive
+        VoicePhase.IDLE -> VioletPulse
+        VoicePhase.LISTENING -> ElectricCyan
         VoicePhase.THINKING -> ElectricCyan
         VoicePhase.SPEAKING -> ElectricCyan
-        VoicePhase.MUTED -> ObsidianBorder
+        VoicePhase.MUTED -> Color(0xFF9F1239)
     }
 
     val primaryColor by animateColorAsState(
         targetValue = targetPrimaryColor,
-        animationSpec = tween(durationMillis = 350),
+        animationSpec = tween(350),
         label = "orbPrimary"
     )
     val secondaryColor by animateColorAsState(
         targetValue = targetSecondaryColor,
-        animationSpec = tween(durationMillis = 350),
+        animationSpec = tween(350),
         label = "orbSecondary"
     )
 
     val animatedLevel by animateFloatAsState(
         targetValue = audioLevel.coerceIn(0.08f, 1.0f),
-        animationSpec = tween(durationMillis = 120),
-        label = "audioLevelAnim"
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
+        label = "orbAudioLevel"
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "orbPulse")
-    val ring1Progress by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "orbInfinite")
+    val pulseProgress by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (phase == VoicePhase.SPEAKING) 1250 else 1900,
-                easing = FastOutSlowInEasing
+                durationMillis = when (phase) {
+                    VoicePhase.SPEAKING -> 1150
+                    VoicePhase.LISTENING -> 1500
+                    VoicePhase.THINKING -> 950
+                    else -> 2400
+                },
+                easing = LinearEasing
             ),
             repeatMode = RepeatMode.Restart
         ),
-        label = "ring1"
+        label = "pulseProgress"
     )
-    val ring2Progress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (phase == VoicePhase.SPEAKING) 1250 else 1900,
-                easing = FastOutSlowInEasing
-            ),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ring2"
-    )
-    val orbitAngle by infiniteTransition.animateFloat(
+    val rotationAngle by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4200, easing = LinearEasing),
+            animation = tween(durationMillis = 6500, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "orbitAngle"
+        label = "rotationAngle"
     )
-
-    val ring2Delayed = (ring2Progress + 0.5f) % 1f
-    val activePulseBoost = if (phase == VoicePhase.IDLE || phase == VoicePhase.MUTED) 0.04f else animatedLevel * 0.18f
 
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            modifier = Modifier.size(176.dp),
+            modifier = Modifier.size(196.dp),
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
-                val baseRadius = size.minDimension * 0.24f * (1f + activePulseBoost * 0.45f)
+                val baseRadius = size.minDimension * 0.23f
+                val activeBoost = when (phase) {
+                    VoicePhase.IDLE -> 0.04f
+                    VoicePhase.MUTED -> 0.02f
+                    else -> animatedLevel * 0.12f
+                }
 
-                if (phase != VoicePhase.IDLE) {
-                    val maxRingRadius = size.minDimension * 0.48f
-                    val r1 = baseRadius + (maxRingRadius - baseRadius) * ring1Progress
-                    val alpha1 = ((1f - ring1Progress) * (0.25f + activePulseBoost)).coerceIn(0f, 0.45f)
+                // Expanding live pulsing rings
+                listOf(0f, 0.5f).forEach { offset ->
+                    val progress = (pulseProgress + offset) % 1f
+                    val ringRadius = baseRadius * (1.18f + progress * (0.78f + activeBoost * 2.2f))
+                    val alpha = ((1f - progress) * when (phase) {
+                        VoicePhase.IDLE -> 0.20f
+                        VoicePhase.MUTED -> 0.14f
+                        else -> 0.44f
+                    }).coerceIn(0f, 1f)
+
                     drawCircle(
-                        color = primaryColor.copy(alpha = alpha1),
-                        radius = r1,
+                        color = primaryColor.copy(alpha = alpha),
+                        radius = ringRadius,
                         center = center,
                         style = Stroke(width = 2.5.dp.toPx())
                     )
-
-                    val r2 = baseRadius + (maxRingRadius - baseRadius) * ring2Delayed
-                    val alpha2 = ((1f - ring2Delayed) * (0.20f + activePulseBoost)).coerceIn(0f, 0.35f)
-                    drawCircle(
-                        color = secondaryColor.copy(alpha = alpha2),
-                        radius = r2,
-                        center = center,
-                        style = Stroke(width = 2.dp.toPx())
-                    )
                 }
 
+                // Subtle rotating arc accent
+                val arcRadius = baseRadius * 1.48f
+                val startRad = ((rotationAngle - 45f) * PI / 180.0).toFloat()
+                val arcSpan = 100f
+                drawArc(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            secondaryColor.copy(alpha = 0.65f),
+                            primaryColor.copy(alpha = 0.85f),
+                            Color.Transparent
+                        ),
+                        center = center
+                    ),
+                    startAngle = rotationAngle,
+                    sweepAngle = arcSpan,
+                    useCenter = false,
+                    topLeft = Offset(center.x - arcRadius, center.y - arcRadius),
+                    size = androidx.compose.ui.geometry.Size(arcRadius * 2f, arcRadius * 2f),
+                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                )
+
+                // Outer ambient radial glow
+                val glowRadius = baseRadius * (1.35f + activeBoost)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            primaryColor.copy(alpha = 0.34f + activePulseBoost * 0.5f),
-                            secondaryColor.copy(alpha = 0.12f),
+                            primaryColor.copy(alpha = 0.34f),
+                            secondaryColor.copy(alpha = 0.10f),
                             Color.Transparent
                         ),
                         center = center,
-                        radius = baseRadius * 1.65f
+                        radius = glowRadius
                     ),
-                    radius = baseRadius * 1.65f,
+                    radius = glowRadius,
                     center = center
                 )
 
+                // Core voice orb
+                val coreRadius = baseRadius * (0.95f + activeBoost * 0.65f)
+                val gradOffset = Offset(
+                    x = center.x + cos(startRad) * (coreRadius * 0.25f),
+                    y = center.y + sin(startRad) * (coreRadius * 0.25f)
+                )
                 drawCircle(
-                    brush = Brush.linearGradient(
-                        colors = listOf(primaryColor, secondaryColor, Color(0xFF141B2D)),
-                        start = Offset(center.x - baseRadius, center.y - baseRadius),
-                        end = Offset(center.x + baseRadius, center.y + baseRadius)
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.28f),
+                            primaryColor,
+                            secondaryColor.copy(alpha = 0.92f)
+                        ),
+                        center = gradOffset,
+                        radius = coreRadius * 1.15f
                     ),
-                    radius = baseRadius,
+                    radius = coreRadius,
                     center = center
-                )
-
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.16f),
-                    radius = baseRadius,
-                    center = center,
-                    style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                val rad = (orbitAngle * PI / 180.0).toFloat()
-                val dotRadius = baseRadius * 1.18f
-                val dotCenter = Offset(
-                    x = center.x + cos(rad) * dotRadius,
-                    y = center.y + sin(rad) * dotRadius
-                )
-                drawCircle(
-                    color = primaryColor,
-                    radius = 4.dp.toPx(),
-                    center = dotCenter
                 )
             }
 
@@ -1130,13 +1118,33 @@ private fun GlowingVoiceOrb(
             )
         }
 
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Text(
+            text = when (phase) {
+                VoicePhase.IDLE -> "READY"
+                VoicePhase.LISTENING -> "LISTENING"
+                VoicePhase.THINKING -> "THINKING"
+                VoicePhase.SPEAKING -> "SPEAKING"
+                VoicePhase.MUTED -> "MUTED"
+            },
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.6.sp
+            ),
+            color = primaryColor
+        )
+
+        Spacer(modifier = Modifier.height(2.dp))
+
         Text(
             text = statusMessage,
+            style = MaterialTheme.typography.bodySmall,
             color = TextSecondary,
-            style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 24.dp)
         )
     }
 }
@@ -1158,48 +1166,33 @@ private fun TranscriptBubble(entry: TranscriptEntry) {
             ),
             color = if (isUser) ObsidianCardUser else ObsidianCardLana,
             border = BorderStroke(
-                width = 1.dp,
-                color = if (entry.isPartial) {
-                    ElectricCyan.copy(alpha = 0.55f)
-                } else if (isUser) {
-                    ElectricCyan.copy(alpha = 0.22f)
-                } else {
-                    ObsidianBorder
-                }
+                1.dp,
+                if (isUser) ElectricCyan.copy(alpha = 0.28f) else ObsidianBorder
             )
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
                         text = if (isUser) "You" else "Lana",
-                        color = if (isUser) ElectricCyan else VioletPulse,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isUser) ElectricCyan else VioletPulse
                     )
-                    if (entry.isPartial) {
-                        Text(
-                            text = "live",
-                            color = EmeraldActive,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = entry.timestamp,
-                        color = TextSecondary.copy(alpha = 0.7f),
-                        fontSize = 10.sp
+                        text = if (entry.isPartial) "live • ${entry.timestamp}" else entry.timestamp,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
                     )
                 }
-                Spacer(modifier = Modifier.height(3.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = entry.text,
-                    color = if (entry.isPartial) TextPrimary.copy(alpha = 0.85f) else TextPrimary,
                     style = MaterialTheme.typography.bodyMedium,
-                    lineHeight = 20.sp
+                    color = if (entry.isPartial) TextPrimary.copy(alpha = 0.8f) else TextPrimary
                 )
             }
         }
@@ -1214,61 +1207,53 @@ private fun BottomCallControls(
     onToggleMute: () -> Unit
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (isCallActive) {
-            Button(
+            Surface(
                 onClick = onToggleMute,
-                modifier = Modifier.height(54.dp),
-                shape = RoundedCornerShape(27.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isMuted) CoralEnd.copy(alpha = 0.22f) else ObsidianSurface,
-                    contentColor = if (isMuted) CoralEnd else TextPrimary
-                ),
+                modifier = Modifier.size(56.dp),
+                shape = CircleShape,
+                color = if (isMuted) CoralEnd.copy(alpha = 0.20f) else ObsidianSurface,
                 border = BorderStroke(
                     1.dp,
-                    if (isMuted) CoralEnd.copy(alpha = 0.6f) else ObsidianBorder
+                    if (isMuted) CoralEnd else ObsidianBorder
                 )
             ) {
-                Icon(
-                    imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = if (isMuted) "Unmute" else "Mute",
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isMuted) "Unmute" else "Mute",
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = if (isMuted) "Unmute Microphone" else "Mute Microphone",
+                        tint = if (isMuted) CoralEnd else TextPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.width(20.dp))
         }
 
         Button(
             onClick = onToggleCall,
-            modifier = Modifier
-                .weight(1f, fill = !isCallActive)
-                .height(54.dp),
-            shape = RoundedCornerShape(27.dp),
+            shape = CircleShape,
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isCallActive) CoralEnd else EmeraldActive,
-                contentColor = if (isCallActive) Color.White else Color(0xFF041A12)
-            )
+                contentColor = if (isCallActive) Color.White else Color(0xFF04160E)
+            ),
+            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 16.dp),
+            modifier = Modifier.height(58.dp)
         ) {
             Icon(
                 imageVector = if (isCallActive) Icons.Rounded.CallEnd else Icons.Rounded.Call,
-                contentDescription = if (isCallActive) "End Call" else "Start Call",
-                modifier = Modifier.size(20.dp)
+                contentDescription = null,
+                modifier = Modifier.size(22.dp)
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = if (isCallActive) "End Live Call" else "Start Live Call",
-                fontWeight = FontWeight.Bold,
+                text = if (isCallActive) "End Call" else "Start Call",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 softWrap = false
             )
@@ -1276,32 +1261,129 @@ private fun BottomCallControls(
     }
 }
 
+@Composable
+private fun VoiceSettingsDialog(
+    initialPitch: Float,
+    initialSpeed: Float,
+    onDismiss: () -> Unit,
+    onSave: (Float, Float) -> Unit
+) {
+    var draftPitch by remember(initialPitch) { mutableFloatStateOf(initialPitch) }
+    var draftSpeed by remember(initialSpeed) { mutableFloatStateOf(initialSpeed) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                text = "Voice Settings",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Voice Pitch",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2fx", draftPitch),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = ElectricCyan
+                        )
+                    }
+                    Slider(
+                        value = draftPitch,
+                        onValueChange = { draftPitch = (it * 20f).toInt() / 20f },
+                        valueRange = 0.5f..2.0f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ElectricCyan,
+                            activeTrackColor = ElectricCyan,
+                            inactiveTrackColor = ObsidianBorder
+                        )
+                    )
+                }
+
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Speech Speed",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2fx", draftSpeed),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = VioletPulse
+                        )
+                    }
+                    Slider(
+                        value = draftSpeed,
+                        onValueChange = { draftSpeed = (it * 20f).toInt() / 20f },
+                        valueRange = 0.5f..2.0f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = VioletPulse,
+                            activeTrackColor = VioletPulse,
+                            inactiveTrackColor = ObsidianBorder
+                        )
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(draftPitch, draftSpeed) }) {
+                Text(
+                    text = "Save",
+                    color = ElectricCyan,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Cancel",
+                    color = TextSecondary
+                )
+            }
+        }
+    )
+}
+
 private fun generateAssistantReply(userInput: String, language: AssistantLanguage): String {
-    val trimmed = userInput.trim()
-    val lower = trimmed.lowercase(Locale.ROOT)
+    val lower = userInput.lowercase(Locale.ROOT)
     return if (language == AssistantLanguage.BENGALI) {
         when {
-            lower.contains("hello") || lower.contains("hi") || trimmed.contains("হ্যালো") || trimmed.contains("হাই") ->
-                "হ্যালো! আমি লানা। বলুন, আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
-            trimmed.contains("কেমন আছ") || lower.contains("how are you") ->
-                "আমি একদম ভালো আছি, ধন্যবাদ! আপনি কেমন আছেন?"
+            lower.contains("hello") || lower.contains("hi") || userInput.contains("হ্যালো") || userInput.contains("নমস্কার") ->
+                "নমস্কার! আমি লানা। বলুন, আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
+            lower.contains("time") || userInput.contains("সময়") ->
+                "এখন সময় ${currentTimeFormatted()}।"
             else ->
-                "আপনি বলেছেন: \"$trimmed\"। আমি শুনছি—আরও কিছু জানতে বা বলতে চাইলে বলুন।"
+                "আপনি বলেছেন: \"$userInput\"। আমি শুনছি—আরও কিছু জানতে চাইলে নির্দ্বিধায় বলুন।"
         }
     } else {
         when {
             lower.contains("hello") || lower.contains("hi") || lower.contains("hey") ->
-                "Hey there! I'm Lana. What's on your mind right now?"
-            lower.contains("how are you") ->
-                "Running smooth and ready to listen. How's your day going?"
-            lower.contains("bengali") || lower.contains("bangla") ->
-                "You can switch to বাংলা anytime using the language toggle at the top."
+                "Hey there! I'm Lana. What's on your mind today?"
+            lower.contains("time") ->
+                "It's currently ${currentTimeFormatted()}."
             else ->
-                "I heard you say: \"$trimmed\". Want to dig deeper into that or try something else?"
+                "I heard: \"$userInput\". Keep going—what would you like to explore next?"
         }
     }
 }
 
 private fun currentTimeFormatted(): String {
-    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+    return SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
 }
